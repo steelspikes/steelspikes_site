@@ -1,0 +1,15 @@
+node_modules
+.next
+.git
+.gitignore
+data
+*.tsbuildinfo
+next-env.d.ts
+npm-debug.log*
+.env*
+Dockerfile
+.dockerignore
+run.bat
+README.md
+docker-compose.yml
+Caddyfile
