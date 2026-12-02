@@ -1,0 +1,53 @@
+# Producción: app Next.js + Caddy (reverse proxy con HTTPS automático vía Let's Encrypt)
+#
+# Uso en el servidor:
+#   cp .env.example .env      # edita DOMAIN y ACME_EMAIL
+#   sudo chown -R 1000:1000 data   # el contenedor corre como "node" (uid 1000)
+#   docker compose up -d --build
+#
+# Requisitos: el registro DNS (A/AAAA) de DOMAIN apunta a este servidor
+# y los puertos 80 y 443 están abiertos y libres.
+
+services:
+  app:
+    build: .
+    image: steelspikes:latest
+    container_name: steelspikes
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      # Detrás de Caddy el sitio se sirve por HTTPS, así que las cookies seguras funcionan
+      INSECURE_COOKIES: "0"
+    volumes:
+      - ./data:/app/data          # base SQLite (disks.db) persistente
+    expose:
+      - "3000"                    # solo accesible dentro de la red de compose, no desde fuera
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: steelspikes-caddy
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"             # HTTP/3
+    environment:
+      DOMAIN: ${DOMAIN:?Define DOMAIN en .env}
+      ACME_EMAIL: ${ACME_EMAIL:?Define ACME_EMAIL en .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data          # certificados SSL (no borrar: Let's Encrypt limita emisiones)
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

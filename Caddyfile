@@ -1,0 +1,25 @@
+{
+	# Correo para avisos de Let's Encrypt (expiración, problemas con el certificado)
+	email {$ACME_EMAIL}
+}
+
+# Caddy obtiene y renueva el certificado SSL automáticamente para este dominio
+# y redirige HTTP -> HTTPS por sí solo.
+{$DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	reverse_proxy app:3000
+}
+
+# Opcional: redirigir www al dominio principal (descomenta si tienes DNS para www)
+# www.{$DOMAIN} {
+# 	redir https://{$DOMAIN}{uri} permanent
+# }
