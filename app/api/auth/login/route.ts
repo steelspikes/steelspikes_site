@@ -23,7 +23,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
   }
 
-  if (typeof password !== 'string' || !checkPassword(password)) {
+  if (typeof password !== 'string' || !(await checkPassword(password))) {
     registerFailure();
     return NextResponse.json({ error: 'Incorrect password' }, { status: 401 });
   }

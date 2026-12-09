@@ -14,17 +14,17 @@ function sign(payload: string, secret: string) {
 }
 
 /** Signed token: base64url({exp, v}).hmac — bound to the current password version/secret. */
-export function createToken(): string {
-  const { tokenSecret, tokenVersion } = getAdmin();
+export async function createToken(): Promise<string> {
+  const { tokenSecret, tokenVersion } = await getAdmin();
   const payload = b64(JSON.stringify({ exp: Date.now() + SESSION_SECONDS * 1000, v: tokenVersion }));
   return `${payload}.${sign(payload, tokenSecret)}`;
 }
 
-function verifyToken(token: string | undefined): boolean {
+async function verifyToken(token: string | undefined): Promise<boolean> {
   if (!token) return false;
   const [payload, sig] = token.split('.');
   if (!payload || !sig) return false;
-  const { tokenSecret, tokenVersion } = getAdmin();
+  const { tokenSecret, tokenVersion } = await getAdmin();
   const expected = Buffer.from(sign(payload, tokenSecret));
   const given = Buffer.from(sig);
   if (expected.length !== given.length || !crypto.timingSafeEqual(expected, given)) return false;
@@ -46,12 +46,12 @@ export async function requireAdmin(): Promise<NextResponse | null> {
   return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 }
 
-export function checkPassword(password: string): boolean {
-  return bcrypt.compareSync(password, getAdmin().passwordHash);
+export async function checkPassword(password: string): Promise<boolean> {
+  return bcrypt.compareSync(password, (await getAdmin()).passwordHash);
 }
 
 export async function setSessionCookie() {
-  (await cookies()).set(COOKIE_NAME, createToken(), {
+  (await cookies()).set(COOKIE_NAME, await createToken(), {
     httpOnly: true,
     sameSite: 'strict',
     secure: process.env.NODE_ENV === 'production' && process.env.INSECURE_COOKIES !== '1',

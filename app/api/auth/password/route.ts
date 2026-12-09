@@ -14,7 +14,7 @@ export async function PUT(request: Request) {
   }
   const { currentPassword, newPassword } = body;
 
-  if (typeof currentPassword !== 'string' || !checkPassword(currentPassword)) {
+  if (typeof currentPassword !== 'string' || !(await checkPassword(currentPassword))) {
     return NextResponse.json({ error: 'Current password is incorrect' }, { status: 401 });
   }
   if (typeof newPassword !== 'string' || newPassword.length < 4 || newPassword.length > 72) {
@@ -24,7 +24,7 @@ export async function PUT(request: Request) {
     );
   }
 
-  setAdminPassword(newPassword);
+  await setAdminPassword(newPassword);
   // Old tokens are now invalid; issue a fresh one for this session.
   await setSessionCookie();
   return NextResponse.json({ message: 'Password updated' });

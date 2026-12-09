@@ -12,7 +12,7 @@ function cleanUrl(value: unknown): string {
 
 export async function GET() {
   try {
-    const albums = getAllAlbums();
+    const albums = await getAllAlbums();
     const formatted = albums.map((a) => ({
       ...a,
       genres: JSON.parse(a.genres || '[]'),
@@ -57,7 +57,7 @@ export async function POST(request: Request) {
       genreArray = ['Music'];
     }
 
-    const inserted = insertAlbum({
+    const inserted = await insertAlbum({
       title: title.trim(),
       imageUrl: imageUrl.trim(),
       genres: genreArray,
@@ -115,7 +115,7 @@ export async function PUT(request: Request) {
       genreArray = ['Music'];
     }
 
-    const updated = updateAlbum(Number(id), {
+    const updated = await updateAlbum(Number(id), {
       title: title.trim(),
       imageUrl: imageUrl.trim(),
       genres: genreArray,
@@ -149,7 +149,7 @@ export async function DELETE(request: Request) {
       return NextResponse.json({ error: 'Missing album ID' }, { status: 400 });
     }
 
-    deleteAlbum(Number(idParam));
+    await deleteAlbum(Number(idParam));
     return NextResponse.json({ message: 'Album deleted successfully' });
   } catch (error) {
     console.error('Error deleting album:', error);

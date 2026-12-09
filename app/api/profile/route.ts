@@ -4,7 +4,7 @@ import { getProfile, updateProfile } from '@/app/lib/db';
 
 export async function GET() {
   try {
-    const profile = getProfile();
+    const profile = await getProfile();
     return NextResponse.json({
       ...profile,
       socialLinks: JSON.parse(profile.socialLinks || '{}'),
@@ -30,7 +30,7 @@ export async function PUT(request: Request) {
       );
     }
 
-    const updated = updateProfile({
+    const updated = await updateProfile({
       name: name.trim(),
       role: role.trim(),
       heroSubtitle: heroSubtitle.trim(),

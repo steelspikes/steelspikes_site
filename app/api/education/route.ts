@@ -30,7 +30,7 @@ function parse(body: Record<string, unknown>): { data: EducationInput } | { erro
 
 export async function GET() {
   try {
-    return NextResponse.json(getAllEducation());
+    return NextResponse.json(await getAllEducation());
   } catch (error) {
     console.error('Error fetching education:', error);
     return NextResponse.json({ error: 'Error fetching education' }, { status: 500 });
@@ -44,7 +44,7 @@ export async function POST(request: Request) {
     const parsed = parse(await request.json());
     if ('error' in parsed) return NextResponse.json({ error: parsed.error }, { status: 400 });
     return NextResponse.json(
-      { message: 'Education added successfully', education: insertEducation(parsed.data) },
+      { message: 'Education added successfully', education: await insertEducation(parsed.data) },
       { status: 201 }
     );
   } catch (error) {
@@ -64,7 +64,7 @@ export async function PUT(request: Request) {
     if ('error' in parsed) return NextResponse.json({ error: parsed.error }, { status: 400 });
     return NextResponse.json({
       message: 'Education updated successfully',
-      education: updateEducation(id, parsed.data),
+      education: await updateEducation(id, parsed.data),
     });
   } catch (error) {
     console.error('Error updating education:', error);
@@ -78,7 +78,7 @@ export async function DELETE(request: Request) {
   try {
     const id = Number(new URL(request.url).searchParams.get('id'));
     if (!id) return NextResponse.json({ error: 'Missing education ID' }, { status: 400 });
-    deleteEducation(id);
+    await deleteEducation(id);
     return NextResponse.json({ message: 'Education deleted successfully' });
   } catch (error) {
     console.error('Error deleting education:', error);

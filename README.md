@@ -20,6 +20,20 @@ You can start editing the page by modifying `app/page.tsx`. The page auto-update
 
 This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
 
+## Database (Turso)
+
+The app talks to SQLite through [`@libsql/client`](https://docs.turso.tech/sdk/ts/quickstart) (`app/lib/db.ts`). Tables, migrations and default seed data are created automatically on the first request.
+
+| Variable             | Where                          | Value                                          |
+| -------------------- | ------------------------------ | ---------------------------------------------- |
+| `TURSO_DATABASE_URL` | Vercel → Settings → Env Vars   | `turso db show <db> --url` (`libsql://...`)    |
+| `TURSO_AUTH_TOKEN`   | Vercel → Settings → Env Vars   | `turso db tokens create <db>`                  |
+
+- **Local dev:** without `TURSO_DATABASE_URL` it uses the local file `data/disks.db`. To use Turso locally, copy `.env.example` to `.env.local` and fill it in.
+- **Vercel:** if `TURSO_DATABASE_URL` is missing the app throws instead of writing to the (read-only, ephemeral) filesystem.
+- **Moving the existing local data to Turso:** `turso db create <db> --from-file data/disks.db`.
+- A fresh database is seeded with the admin password `admin` — change it from the admin dashboard right away.
+
 ## Learn More
 
 To learn more about Next.js, take a look at the following resources:

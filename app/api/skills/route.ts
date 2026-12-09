@@ -33,14 +33,14 @@ function parse(body: Record<string, unknown>): { data: SkillGroupInput } | { err
   return { data: { icon, title, description, skills } };
 }
 
-const format = (g: ReturnType<typeof getAllSkillGroups>[number]) => ({
+const format = (g: Awaited<ReturnType<typeof getAllSkillGroups>>[number]) => ({
   ...g,
   skills: JSON.parse(g.skills || '[]') as string[],
 });
 
 export async function GET() {
   try {
-    return NextResponse.json(getAllSkillGroups().map(format));
+    return NextResponse.json((await getAllSkillGroups()).map(format));
   } catch (error) {
     console.error('Error fetching skills:', error);
     return NextResponse.json({ error: 'Error fetching skills' }, { status: 500 });
@@ -54,7 +54,7 @@ export async function POST(request: Request) {
     const parsed = parse(await request.json());
     if ('error' in parsed) return NextResponse.json({ error: parsed.error }, { status: 400 });
     return NextResponse.json(
-      { message: 'Skill group added successfully', group: format(insertSkillGroup(parsed.data)) },
+      { message: 'Skill group added successfully', group: format(await insertSkillGroup(parsed.data)) },
       { status: 201 }
     );
   } catch (error) {
@@ -75,7 +75,7 @@ export async function PUT(request: Request) {
       if (ids.some((n: number) => !Number.isInteger(n))) {
         return NextResponse.json({ error: 'Invalid order' }, { status: 400 });
       }
-      reorderSkillGroups(ids);
+      await reorderSkillGroups(ids);
       return NextResponse.json({ message: 'Order updated' });
     }
 
@@ -85,7 +85,7 @@ export async function PUT(request: Request) {
     if ('error' in parsed) return NextResponse.json({ error: parsed.error }, { status: 400 });
     return NextResponse.json({
       message: 'Skill group updated successfully',
-      group: format(updateSkillGroup(id, parsed.data)),
+      group: format(await updateSkillGroup(id, parsed.data)),
     });
   } catch (error) {
     console.error('Error updating skill group:', error);
@@ -99,7 +99,7 @@ export async function DELETE(request: Request) {
   try {
     const id = Number(new URL(request.url).searchParams.get('id'));
     if (!id) return NextResponse.json({ error: 'Missing group ID' }, { status: 400 });
-    deleteSkillGroup(id);
+    await deleteSkillGroup(id);
     return NextResponse.json({ message: 'Skill group deleted successfully' });
   } catch (error) {
     console.error('Error deleting skill group:', error);

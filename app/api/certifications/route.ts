@@ -34,7 +34,7 @@ function parse(body: Record<string, unknown>): { data: CertificationInput } | { 
 
 export async function GET() {
   try {
-    return NextResponse.json(getAllCertifications());
+    return NextResponse.json(await getAllCertifications());
   } catch (error) {
     console.error('Error fetching certifications:', error);
     return NextResponse.json({ error: 'Error fetching certifications' }, { status: 500 });
@@ -48,7 +48,7 @@ export async function POST(request: Request) {
     const parsed = parse(await request.json());
     if ('error' in parsed) return NextResponse.json({ error: parsed.error }, { status: 400 });
     return NextResponse.json(
-      { message: 'Certification added successfully', certification: insertCertification(parsed.data) },
+      { message: 'Certification added successfully', certification: await insertCertification(parsed.data) },
       { status: 201 }
     );
   } catch (error) {
@@ -68,7 +68,7 @@ export async function PUT(request: Request) {
     if ('error' in parsed) return NextResponse.json({ error: parsed.error }, { status: 400 });
     return NextResponse.json({
       message: 'Certification updated successfully',
-      certification: updateCertification(id, parsed.data),
+      certification: await updateCertification(id, parsed.data),
     });
   } catch (error) {
     console.error('Error updating certification:', error);
@@ -82,7 +82,7 @@ export async function DELETE(request: Request) {
   try {
     const id = Number(new URL(request.url).searchParams.get('id'));
     if (!id) return NextResponse.json({ error: 'Missing certification ID' }, { status: 400 });
-    deleteCertification(id);
+    await deleteCertification(id);
     return NextResponse.json({ message: 'Certification deleted successfully' });
   } catch (error) {
     console.error('Error deleting certification:', error);

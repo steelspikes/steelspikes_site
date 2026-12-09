@@ -36,7 +36,7 @@ function parse(body: Record<string, unknown>): { data: ExperienceInput } | { err
 
 export async function GET() {
   try {
-    return NextResponse.json(getAllExperience());
+    return NextResponse.json(await getAllExperience());
   } catch (error) {
     console.error('Error fetching experience:', error);
     return NextResponse.json({ error: 'Error fetching experience' }, { status: 500 });
@@ -50,7 +50,7 @@ export async function POST(request: Request) {
     const parsed = parse(await request.json());
     if ('error' in parsed) return NextResponse.json({ error: parsed.error }, { status: 400 });
     return NextResponse.json(
-      { message: 'Experience added successfully', experience: insertExperience(parsed.data) },
+      { message: 'Experience added successfully', experience: await insertExperience(parsed.data) },
       { status: 201 }
     );
   } catch (error) {
@@ -70,7 +70,7 @@ export async function PUT(request: Request) {
     if ('error' in parsed) return NextResponse.json({ error: parsed.error }, { status: 400 });
     return NextResponse.json({
       message: 'Experience updated successfully',
-      experience: updateExperience(id, parsed.data),
+      experience: await updateExperience(id, parsed.data),
     });
   } catch (error) {
     console.error('Error updating experience:', error);
@@ -84,7 +84,7 @@ export async function DELETE(request: Request) {
   try {
     const id = Number(new URL(request.url).searchParams.get('id'));
     if (!id) return NextResponse.json({ error: 'Missing experience ID' }, { status: 400 });
-    deleteExperience(id);
+    await deleteExperience(id);
     return NextResponse.json({ message: 'Experience deleted successfully' });
   } catch (error) {
     console.error('Error deleting experience:', error);

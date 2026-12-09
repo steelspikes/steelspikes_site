@@ -41,14 +41,14 @@ function parse(body: Record<string, unknown>): { data: ProjectInput } | { error:
   return { data: { title, description, tags, githubUrl, liveUrl, imageUrl } };
 }
 
-const format = (p: ReturnType<typeof getAllProjects>[number]) => ({
+const format = (p: Awaited<ReturnType<typeof getAllProjects>>[number]) => ({
   ...p,
   tags: JSON.parse(p.tags || '[]') as string[],
 });
 
 export async function GET() {
   try {
-    return NextResponse.json(getAllProjects().map(format));
+    return NextResponse.json((await getAllProjects()).map(format));
   } catch (error) {
     console.error('Error fetching projects:', error);
     return NextResponse.json({ error: 'Error fetching projects' }, { status: 500 });
@@ -62,7 +62,7 @@ export async function POST(request: Request) {
     const parsed = parse(await request.json());
     if ('error' in parsed) return NextResponse.json({ error: parsed.error }, { status: 400 });
     return NextResponse.json(
-      { message: 'Project added successfully', project: format(insertProject(parsed.data)) },
+      { message: 'Project added successfully', project: format(await insertProject(parsed.data)) },
       { status: 201 }
     );
   } catch (error) {
@@ -83,7 +83,7 @@ export async function PUT(request: Request) {
       if (ids.some((n: number) => !Number.isInteger(n))) {
         return NextResponse.json({ error: 'Invalid order' }, { status: 400 });
       }
-      reorderProjects(ids);
+      await reorderProjects(ids);
       return NextResponse.json({ message: 'Order updated' });
     }
 
@@ -93,7 +93,7 @@ export async function PUT(request: Request) {
     if ('error' in parsed) return NextResponse.json({ error: parsed.error }, { status: 400 });
     return NextResponse.json({
       message: 'Project updated successfully',
-      project: format(updateProject(id, parsed.data)),
+      project: format(await updateProject(id, parsed.data)),
     });
   } catch (error) {
     console.error('Error updating project:', error);
@@ -107,7 +107,7 @@ export async function DELETE(request: Request) {
   try {
     const id = Number(new URL(request.url).searchParams.get('id'));
     if (!id) return NextResponse.json({ error: 'Missing project ID' }, { status: 400 });
-    deleteProject(id);
+    await deleteProject(id);
     return NextResponse.json({ message: 'Project deleted successfully' });
   } catch (error) {
     console.error('Error deleting project:', error);

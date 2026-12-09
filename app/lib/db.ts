@@ -1,5 +1,4 @@
-import Database from 'better-sqlite3';
-import path from 'path';
+import { createClient, type Client, type InStatement, type InValue } from '@libsql/client';
 import fs from 'fs';
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
@@ -27,278 +26,297 @@ export interface DBProfile {
   socialLinks: string; // JSON string
 }
 
-const dbDir = path.join(process.cwd(), 'data');
-if (!fs.existsSync(dbDir)) {
-  fs.mkdirSync(dbDir, { recursive: true });
+// ── Connection ───────────────────────────────────────────────────────
+// Production (Vercel): Turso, configured through environment variables
+//   TURSO_DATABASE_URL  e.g. libsql://<db>-<org>.turso.io
+//   TURSO_AUTH_TOKEN    token from `turso db tokens create <db>`
+// Local dev without those variables: falls back to the local file data/disks.db.
+function createDbClient(): Client {
+  const url = process.env.TURSO_DATABASE_URL;
+  if (url) return createClient({ url, authToken: process.env.TURSO_AUTH_TOKEN });
+
+  if (process.env.VERCEL) {
+    throw new Error('TURSO_DATABASE_URL is not set. Add it (and TURSO_AUTH_TOKEN) in the Vercel project settings.');
+  }
+  fs.mkdirSync('data', { recursive: true });
+  return createClient({ url: 'file:data/disks.db' });
 }
 
-const dbPath = path.join(dbDir, 'disks.db');
-const db = new Database(dbPath);
+// Reuse one client across hot reloads / invocations of the same instance.
+const g = globalThis as unknown as { __dbClient?: Client; __dbReady?: Promise<void> };
+const client = (): Client => (g.__dbClient ??= createDbClient());
 
-// Was the skill_groups table already there? (seed defaults only on first creation)
-const skillGroupsExisted = !!db
-  .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_groups'")
-  .get();
+type Row = Record<string, unknown>;
+const toObjects = (r: { columns: string[]; rows: ArrayLike<unknown>[] }): Row[] =>
+  r.rows.map((row) => Object.fromEntries(r.columns.map((c, i) => [c, row[i]])));
 
-// Initialize tables
-db.exec(`
-  CREATE TABLE IF NOT EXISTS albums (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    title TEXT NOT NULL,
-    imageUrl TEXT NOT NULL,
-    genres TEXT NOT NULL,
-    releaseDate TEXT NOT NULL,
-    platformUrl TEXT DEFAULT '',
-    createdAt DATETIME DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS profile (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    name TEXT NOT NULL,
-    role TEXT NOT NULL,
-    heroSubtitle TEXT NOT NULL,
-    avatarUrl TEXT DEFAULT '',
-    cvUrl TEXT DEFAULT '',
-    musicIntro TEXT DEFAULT '',
-    socialLinks TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS experience (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    role TEXT NOT NULL,
-    company TEXT NOT NULL,
-    startDate TEXT NOT NULL,
-    endDate TEXT NOT NULL DEFAULT '',
-    current INTEGER NOT NULL DEFAULT 0,
-    modality TEXT NOT NULL DEFAULT 'On-site',
-    description TEXT NOT NULL DEFAULT ''
-  );
-
-  CREATE TABLE IF NOT EXISTS education (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    degree TEXT NOT NULL,
-    institution TEXT NOT NULL,
-    startDate TEXT NOT NULL,
-    endDate TEXT NOT NULL DEFAULT '',
-    current INTEGER NOT NULL DEFAULT 0,
-    description TEXT NOT NULL DEFAULT ''
-  );
-
-  CREATE TABLE IF NOT EXISTS certifications (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL,
-    issuer TEXT NOT NULL,
-    issueDate TEXT NOT NULL,
-    expirationDate TEXT NOT NULL DEFAULT '',
-    credentialUrl TEXT NOT NULL DEFAULT ''
-  );
-
-  CREATE TABLE IF NOT EXISTS skill_groups (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    icon TEXT NOT NULL DEFAULT 'Server',
-    title TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    skills TEXT NOT NULL DEFAULT '[]',
-    position INTEGER NOT NULL DEFAULT 0
-  );
-
-  CREATE TABLE IF NOT EXISTS projects (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    title TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    tags TEXT NOT NULL DEFAULT '[]',
-    githubUrl TEXT NOT NULL DEFAULT '',
-    liveUrl TEXT NOT NULL DEFAULT '',
-    imageUrl TEXT NOT NULL DEFAULT '',
-    position INTEGER NOT NULL DEFAULT 0
-  );
-
-  CREATE TABLE IF NOT EXISTS section_texts (
-    key TEXT PRIMARY KEY,
-    subtitle TEXT NOT NULL DEFAULT ''
-  );
-
-  CREATE TABLE IF NOT EXISTS admin (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    passwordHash TEXT NOT NULL,
-    tokenSecret TEXT NOT NULL,
-    tokenVersion INTEGER NOT NULL DEFAULT 1
-  );
-`);
-
-// Seed default admin (password "admin") if empty. Change it from the admin dashboard.
-const adminCount = db.prepare('SELECT COUNT(*) as count FROM admin').get() as { count: number };
-if (adminCount.count === 0) {
-  db.prepare('INSERT INTO admin (id, passwordHash, tokenSecret) VALUES (1, ?, ?)').run(
-    bcrypt.hashSync('admin', 10),
-    crypto.randomBytes(32).toString('hex')
-  );
+async function exec(sql: string, args: InValue[] = []) {
+  await ready();
+  return client().execute({ sql, args });
+}
+async function all<T>(sql: string, args: InValue[] = []): Promise<T[]> {
+  return toObjects(await exec(sql, args)) as T[];
+}
+async function get<T>(sql: string, args: InValue[] = []): Promise<T> {
+  return (await all<T>(sql, args))[0];
+}
+/** Runs several statements atomically (one write transaction). */
+async function transaction(stmts: InStatement[]) {
+  await ready();
+  if (stmts.length) await client().batch(stmts, 'write');
 }
 
-// Migration: one link per platform (replaces the single legacy `platformUrl`)
-const albumCols = (db.prepare('PRAGMA table_info(albums)').all() as { name: string }[]).map((c) => c.name);
-if (!albumCols.includes('spotifyUrl')) {
-  db.exec("ALTER TABLE albums ADD COLUMN spotifyUrl TEXT DEFAULT ''");
-  db.exec("ALTER TABLE albums ADD COLUMN bandcampUrl TEXT DEFAULT ''");
-  db.exec("UPDATE albums SET spotifyUrl = platformUrl WHERE platformUrl LIKE '%spotify.com%'");
-  db.exec("UPDATE albums SET bandcampUrl = platformUrl WHERE platformUrl LIKE '%bandcamp.com%'");
+/** Creates the schema, runs migrations and seeds defaults. Runs once per server instance. */
+function ready(): Promise<void> {
+  g.__dbReady ??= initialize().catch((err) => {
+    g.__dbReady = undefined; // retry on the next request
+    throw err;
+  });
+  return g.__dbReady;
 }
 
-// Seed default albums if empty
-const countResult = db.prepare('SELECT COUNT(*) as count FROM albums').get() as { count: number };
-if (countResult.count === 0) {
-  const seedStmt = db.prepare(`
-    INSERT INTO albums (title, imageUrl, genres, releaseDate, spotifyUrl)
-    VALUES (?, ?, ?, ?, ?)
+async function initialize(): Promise<void> {
+  const db = client();
+  const one = async <T>(sql: string, args: InValue[] = []) =>
+    toObjects(await db.execute({ sql, args }))[0] as T | undefined;
+
+  // Was the skill_groups table already there? (seed defaults only on first creation)
+  const skillGroupsExisted = !!(await one(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_groups'"
+  ));
+
+  await db.executeMultiple(`
+    CREATE TABLE IF NOT EXISTS albums (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      imageUrl TEXT NOT NULL,
+      genres TEXT NOT NULL,
+      releaseDate TEXT NOT NULL,
+      platformUrl TEXT DEFAULT '',
+      createdAt DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS profile (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      name TEXT NOT NULL,
+      role TEXT NOT NULL,
+      heroSubtitle TEXT NOT NULL,
+      avatarUrl TEXT DEFAULT '',
+      cvUrl TEXT DEFAULT '',
+      musicIntro TEXT DEFAULT '',
+      socialLinks TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS experience (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      role TEXT NOT NULL,
+      company TEXT NOT NULL,
+      startDate TEXT NOT NULL,
+      endDate TEXT NOT NULL DEFAULT '',
+      current INTEGER NOT NULL DEFAULT 0,
+      modality TEXT NOT NULL DEFAULT 'On-site',
+      description TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE TABLE IF NOT EXISTS education (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      degree TEXT NOT NULL,
+      institution TEXT NOT NULL,
+      startDate TEXT NOT NULL,
+      endDate TEXT NOT NULL DEFAULT '',
+      current INTEGER NOT NULL DEFAULT 0,
+      description TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE TABLE IF NOT EXISTS certifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      issuer TEXT NOT NULL,
+      issueDate TEXT NOT NULL,
+      expirationDate TEXT NOT NULL DEFAULT '',
+      credentialUrl TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE TABLE IF NOT EXISTS skill_groups (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      icon TEXT NOT NULL DEFAULT 'Server',
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      skills TEXT NOT NULL DEFAULT '[]',
+      position INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS projects (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      tags TEXT NOT NULL DEFAULT '[]',
+      githubUrl TEXT NOT NULL DEFAULT '',
+      liveUrl TEXT NOT NULL DEFAULT '',
+      imageUrl TEXT NOT NULL DEFAULT '',
+      position INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS section_texts (
+      key TEXT PRIMARY KEY,
+      subtitle TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE TABLE IF NOT EXISTS admin (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      passwordHash TEXT NOT NULL,
+      tokenSecret TEXT NOT NULL,
+      tokenVersion INTEGER NOT NULL DEFAULT 1
+    );
   `);
 
-  seedStmt.run(
-    'Latency',
-    'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=500&auto=format&fit=crop&q=80',
-    JSON.stringify(['Synthwave', 'Ambient']),
-    '2024-01-01',
-    'https://open.spotify.com'
-  );
-  seedStmt.run(
-    'Zero Confirmation',
-    'https://images.unsplash.com/photo-1518709268805-4e9042af9f23?w=500&auto=format&fit=crop&q=80',
-    JSON.stringify(['Techno', 'Industrial']),
-    '2023-01-01',
-    'https://open.spotify.com'
-  );
-  seedStmt.run(
-    'Mainnet Drift',
-    'https://images.unsplash.com/photo-1508700115892-45ecd05ae2ad?w=500&auto=format&fit=crop&q=80',
-    JSON.stringify(['Lo-Fi', 'Chillwave']),
-    '2023-01-01',
-    'https://open.spotify.com'
-  );
-  seedStmt.run(
-    'Genesis Block',
-    'https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=500&auto=format&fit=crop&q=80',
-    JSON.stringify(['Progressive', 'Ambient']),
-    '2022-01-01',
-    'https://open.spotify.com'
-  );
-}
+  // Seed default admin (password "admin") if empty. Change it from the admin dashboard.
+  // INSERT OR IGNORE: safe if two cold starts race on a fresh database.
+  await db.execute({
+    sql: 'INSERT OR IGNORE INTO admin (id, passwordHash, tokenSecret) VALUES (1, ?, ?)',
+    args: [bcrypt.hashSync('admin', 10), crypto.randomBytes(32).toString('hex')],
+  });
 
-// Migration: releaseDate is stored as ISO YYYY-MM-DD (sortable). Convert legacy free-text values.
-{
-  const rows = db.prepare('SELECT id, releaseDate FROM albums').all() as { id: number; releaseDate: string }[];
-  const upd = db.prepare('UPDATE albums SET releaseDate = ? WHERE id = ?');
-  const pad = (n: number) => String(n).padStart(2, '0');
-  for (const { id, releaseDate } of rows) {
-    const v = (releaseDate || '').trim();
-    if (/^\d{4}-\d{2}-\d{2}$/.test(v)) continue;
-    let iso: string | null = null;
-    if (/^\d{4}$/.test(v)) iso = `${v}-01-01`;
-    else {
-      const d = new Date(v);
-      if (!isNaN(d.getTime())) iso = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  // Migration: one link per platform (replaces the single legacy `platformUrl`)
+  const albumCols = toObjects(await db.execute("SELECT name FROM pragma_table_info('albums')")).map(
+    (c) => c.name as string
+  );
+  if (!albumCols.includes('spotifyUrl')) {
+    await db.batch(
+      [
+        "ALTER TABLE albums ADD COLUMN spotifyUrl TEXT DEFAULT ''",
+        "ALTER TABLE albums ADD COLUMN bandcampUrl TEXT DEFAULT ''",
+        "UPDATE albums SET spotifyUrl = platformUrl WHERE platformUrl LIKE '%spotify.com%'",
+        "UPDATE albums SET bandcampUrl = platformUrl WHERE platformUrl LIKE '%bandcamp.com%'",
+      ],
+      'write'
+    );
+  }
+
+  // Seed default albums if empty
+  const albumCount = await one<{ count: number }>('SELECT COUNT(*) as count FROM albums');
+  if (!albumCount?.count) {
+    const sql = 'INSERT INTO albums (title, imageUrl, genres, releaseDate, spotifyUrl) VALUES (?, ?, ?, ?, ?)';
+    const seeds: [string, string, string[], string][] = [
+      ['Latency', 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=500&auto=format&fit=crop&q=80', ['Synthwave', 'Ambient'], '2024-01-01'],
+      ['Zero Confirmation', 'https://images.unsplash.com/photo-1518709268805-4e9042af9f23?w=500&auto=format&fit=crop&q=80', ['Techno', 'Industrial'], '2023-01-01'],
+      ['Mainnet Drift', 'https://images.unsplash.com/photo-1508700115892-45ecd05ae2ad?w=500&auto=format&fit=crop&q=80', ['Lo-Fi', 'Chillwave'], '2023-01-01'],
+      ['Genesis Block', 'https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=500&auto=format&fit=crop&q=80', ['Progressive', 'Ambient'], '2022-01-01'],
+    ];
+    await db.batch(
+      seeds.map(([title, imageUrl, genres, releaseDate]) => ({
+        sql,
+        args: [title, imageUrl, JSON.stringify(genres), releaseDate, 'https://open.spotify.com'],
+      })),
+      'write'
+    );
+  }
+
+  // Migration: releaseDate is stored as ISO YYYY-MM-DD (sortable). Convert legacy free-text values.
+  {
+    const rows = toObjects(
+      await db.execute("SELECT id, releaseDate FROM albums WHERE releaseDate NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'")
+    ) as { id: number; releaseDate: string }[];
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const updates: InStatement[] = [];
+    for (const { id, releaseDate } of rows) {
+      const v = (releaseDate || '').trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(v)) continue;
+      let iso: string | null = null;
+      if (/^\d{4}$/.test(v)) iso = `${v}-01-01`;
+      else {
+        const d = new Date(v);
+        if (!isNaN(d.getTime())) iso = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+      }
+      if (iso) updates.push({ sql: 'UPDATE albums SET releaseDate = ? WHERE id = ?', args: [iso, id] });
     }
-    if (iso) upd.run(iso, id);
+    if (updates.length) await db.batch(updates, 'write');
+  }
+
+  // Seed default profile if empty
+  await db.execute({
+    sql: `INSERT OR IGNORE INTO profile (id, name, role, heroSubtitle, avatarUrl, cvUrl, musicIntro, socialLinks)
+          VALUES (1, ?, ?, ?, ?, ?, ?, ?)`,
+    args: [
+      'Your Name',
+      'Software Engineer & Sound Explorer',
+      'I build robust backend systems and blockchain protocols that scale. Outside of code, I produce electronic music as a way of thinking about systems from another frequency.',
+      '',
+      '/cv.pdf',
+      'Music is the other language I use to think about systems. Every album is an experiment in sonic architecture — patterns, rhythm, tension and resolution.',
+      JSON.stringify({
+        linkedin: 'https://linkedin.com',
+        github: 'https://github.com',
+        facebook: 'https://facebook.com',
+        instagram: 'https://instagram.com',
+        youtube: 'https://youtube.com',
+        bandcamp: 'https://bandcamp.com',
+        spotify: 'https://open.spotify.com',
+        email: 'you@email.com',
+      }),
+    ],
+  });
+
+  // Seed default skill groups only when the table was just created
+  if (!skillGroupsExisted) {
+    const defaults: [string, string, string, string[]][] = [
+      ['Server', 'Backend Development', 'I design and build robust, scalable, high-performance APIs.', ['Node.js', 'Go', 'Python', 'PostgreSQL', 'Redis', 'REST', 'gRPC']],
+      ['Link2', 'Blockchain / Web3', 'Smart contracts, DeFi protocols and decentralized architectures.', ['Solidity', 'Ethereum', 'Hardhat', 'ethers.js', 'IPFS', 'EVM']],
+      ['Layers', 'Systems Architecture', 'Design of distributed, event-driven systems and microservices.', ['Microservices', 'Kafka', 'RabbitMQ', 'DDD', 'CQRS', 'Event Sourcing']],
+      ['Terminal', 'Tools / DevOps', 'Infrastructure as code, CI/CD and container orchestration.', ['Docker', 'Kubernetes', 'GitHub Actions', 'Terraform', 'AWS', 'Linux']],
+    ];
+    await db.batch(
+      defaults.map(([icon, title, description, skills], i) => ({
+        sql: 'INSERT INTO skill_groups (icon, title, description, skills, position) VALUES (?, ?, ?, ?, ?)',
+        args: [icon, title, description, JSON.stringify(skills), i],
+      })),
+      'write'
+    );
   }
 }
 
-// Seed default profile if empty
-const profileCount = db.prepare('SELECT COUNT(*) as count FROM profile').get() as { count: number };
-if (profileCount.count === 0) {
-  const seedProfile = db.prepare(`
-    INSERT INTO profile (id, name, role, heroSubtitle, avatarUrl, cvUrl, musicIntro, socialLinks)
-    VALUES (1, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  seedProfile.run(
-    'Your Name',
-    'Software Engineer & Sound Explorer',
-    'I build robust backend systems and blockchain protocols that scale. Outside of code, I produce electronic music as a way of thinking about systems from another frequency.',
-    '',
-    '/cv.pdf',
-    'Music is the other language I use to think about systems. Every album is an experiment in sonic architecture — patterns, rhythm, tension and resolution.',
-    JSON.stringify({
-      linkedin: 'https://linkedin.com',
-      github: 'https://github.com',
-      facebook: 'https://facebook.com',
-      instagram: 'https://instagram.com',
-      youtube: 'https://youtube.com',
-      bandcamp: 'https://bandcamp.com',
-      spotify: 'https://open.spotify.com',
-      email: 'you@email.com',
-    })
-  );
-}
-
-export function getAllAlbums(): DBAlbum[] {
-  const stmt = db.prepare('SELECT * FROM albums ORDER BY releaseDate DESC, id DESC');
-  return stmt.all() as DBAlbum[];
-}
-
-export function insertAlbum(data: {
+// ── Albums ───────────────────────────────────────────────────────────
+export interface AlbumInput {
   title: string;
   imageUrl: string;
   genres: string[];
   releaseDate: string;
   spotifyUrl?: string;
   bandcampUrl?: string;
-}): DBAlbum {
-  const stmt = db.prepare(`
-    INSERT INTO albums (title, imageUrl, genres, releaseDate, spotifyUrl, bandcampUrl)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `);
-  const result = stmt.run(
-    data.title,
-    data.imageUrl,
-    JSON.stringify(data.genres),
-    data.releaseDate,
-    data.spotifyUrl || '',
-    data.bandcampUrl || ''
+}
+
+const getAlbum = (id: number) => get<DBAlbum>('SELECT * FROM albums WHERE id = ?', [id]);
+
+export function getAllAlbums(): Promise<DBAlbum[]> {
+  return all<DBAlbum>('SELECT * FROM albums ORDER BY releaseDate DESC, id DESC');
+}
+
+export async function insertAlbum(data: AlbumInput): Promise<DBAlbum> {
+  const r = await exec(
+    'INSERT INTO albums (title, imageUrl, genres, releaseDate, spotifyUrl, bandcampUrl) VALUES (?, ?, ?, ?, ?, ?)',
+    [data.title, data.imageUrl, JSON.stringify(data.genres), data.releaseDate, data.spotifyUrl || '', data.bandcampUrl || '']
   );
-
-  const newId = Number(result.lastInsertRowid);
-  const getStmt = db.prepare('SELECT * FROM albums WHERE id = ?');
-  return getStmt.get(newId) as DBAlbum;
+  return getAlbum(Number(r.lastInsertRowid));
 }
 
-export function deleteAlbum(id: number): void {
-  const stmt = db.prepare('DELETE FROM albums WHERE id = ?');
-  stmt.run(id);
+export async function deleteAlbum(id: number): Promise<void> {
+  await exec('DELETE FROM albums WHERE id = ?', [id]);
 }
 
-export function updateAlbum(
-  id: number,
-  data: {
-    title: string;
-    imageUrl: string;
-    genres: string[];
-    releaseDate: string;
-    spotifyUrl?: string;
-    bandcampUrl?: string;
-  }
-): DBAlbum {
-  const stmt = db.prepare(`
-    UPDATE albums
-    SET title = ?, imageUrl = ?, genres = ?, releaseDate = ?, spotifyUrl = ?, bandcampUrl = ?
-    WHERE id = ?
-  `);
-  stmt.run(
-    data.title,
-    data.imageUrl,
-    JSON.stringify(data.genres),
-    data.releaseDate,
-    data.spotifyUrl || '',
-    data.bandcampUrl || '',
-    id
+export async function updateAlbum(id: number, data: AlbumInput): Promise<DBAlbum> {
+  await exec(
+    'UPDATE albums SET title = ?, imageUrl = ?, genres = ?, releaseDate = ?, spotifyUrl = ?, bandcampUrl = ? WHERE id = ?',
+    [data.title, data.imageUrl, JSON.stringify(data.genres), data.releaseDate, data.spotifyUrl || '', data.bandcampUrl || '', id]
   );
-
-  const getStmt = db.prepare('SELECT * FROM albums WHERE id = ?');
-  return getStmt.get(id) as DBAlbum;
+  return getAlbum(id);
 }
 
-export function getProfile(): DBProfile {
-  const stmt = db.prepare('SELECT * FROM profile WHERE id = 1');
-  return stmt.get() as DBProfile;
+// ── Profile ──────────────────────────────────────────────────────────
+export function getProfile(): Promise<DBProfile> {
+  return get<DBProfile>('SELECT * FROM profile WHERE id = 1');
 }
 
-export function updateProfile(data: {
+export async function updateProfile(data: {
   name: string;
   role: string;
   heroSubtitle: string;
@@ -306,41 +324,42 @@ export function updateProfile(data: {
   cvUrl?: string;
   musicIntro?: string;
   socialLinks: Record<string, string>;
-}): DBProfile {
-  const stmt = db.prepare(`
-    UPDATE profile
-    SET name = ?, role = ?, heroSubtitle = ?, avatarUrl = ?, cvUrl = ?, musicIntro = ?, socialLinks = ?
-    WHERE id = 1
-  `);
-  stmt.run(
-    data.name,
-    data.role,
-    data.heroSubtitle,
-    data.avatarUrl || '',
-    data.cvUrl || '',
-    data.musicIntro || '',
-    JSON.stringify(data.socialLinks)
+}): Promise<DBProfile> {
+  await exec(
+    'UPDATE profile SET name = ?, role = ?, heroSubtitle = ?, avatarUrl = ?, cvUrl = ?, musicIntro = ?, socialLinks = ? WHERE id = 1',
+    [
+      data.name,
+      data.role,
+      data.heroSubtitle,
+      data.avatarUrl || '',
+      data.cvUrl || '',
+      data.musicIntro || '',
+      JSON.stringify(data.socialLinks),
+    ]
   );
   return getProfile();
 }
 
+// ── Admin ────────────────────────────────────────────────────────────
 export interface DBAdmin {
   passwordHash: string;
   tokenSecret: string;
   tokenVersion: number;
 }
 
-export function getAdmin(): DBAdmin {
-  return db.prepare('SELECT passwordHash, tokenSecret, tokenVersion FROM admin WHERE id = 1').get() as DBAdmin;
+export function getAdmin(): Promise<DBAdmin> {
+  return get<DBAdmin>('SELECT passwordHash, tokenSecret, tokenVersion FROM admin WHERE id = 1');
 }
 
 /** Stores a new password hash, rotates the token secret and bumps the version (invalidates every existing session). */
-export function setAdminPassword(newPassword: string): void {
-  db.prepare(
-    'UPDATE admin SET passwordHash = ?, tokenSecret = ?, tokenVersion = tokenVersion + 1 WHERE id = 1'
-  ).run(bcrypt.hashSync(newPassword, 10), crypto.randomBytes(32).toString('hex'));
+export async function setAdminPassword(newPassword: string): Promise<void> {
+  await exec('UPDATE admin SET passwordHash = ?, tokenSecret = ?, tokenVersion = tokenVersion + 1 WHERE id = 1', [
+    bcrypt.hashSync(newPassword, 10),
+    crypto.randomBytes(32).toString('hex'),
+  ]);
 }
 
+// ── Experience ───────────────────────────────────────────────────────
 export interface DBExperience {
   id: number;
   role: string;
@@ -354,28 +373,30 @@ export interface DBExperience {
 
 export type ExperienceInput = Omit<DBExperience, 'id'>;
 
-export function getAllExperience(): DBExperience[] {
-  return db.prepare('SELECT * FROM experience ORDER BY startDate DESC, id DESC').all() as DBExperience[];
+const getExperience = (id: number) => get<DBExperience>('SELECT * FROM experience WHERE id = ?', [id]);
+
+export function getAllExperience(): Promise<DBExperience[]> {
+  return all<DBExperience>('SELECT * FROM experience ORDER BY startDate DESC, id DESC');
 }
 
-export function insertExperience(d: ExperienceInput): DBExperience {
-  const result = db
-    .prepare(
-      'INSERT INTO experience (role, company, startDate, endDate, current, modality, description) VALUES (?, ?, ?, ?, ?, ?, ?)'
-    )
-    .run(d.role, d.company, d.startDate, d.endDate, d.current, d.modality, d.description);
-  return db.prepare('SELECT * FROM experience WHERE id = ?').get(Number(result.lastInsertRowid)) as DBExperience;
+export async function insertExperience(d: ExperienceInput): Promise<DBExperience> {
+  const r = await exec(
+    'INSERT INTO experience (role, company, startDate, endDate, current, modality, description) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    [d.role, d.company, d.startDate, d.endDate, d.current, d.modality, d.description]
+  );
+  return getExperience(Number(r.lastInsertRowid));
 }
 
-export function updateExperience(id: number, d: ExperienceInput): DBExperience {
-  db.prepare(
-    'UPDATE experience SET role = ?, company = ?, startDate = ?, endDate = ?, current = ?, modality = ?, description = ? WHERE id = ?'
-  ).run(d.role, d.company, d.startDate, d.endDate, d.current, d.modality, d.description, id);
-  return db.prepare('SELECT * FROM experience WHERE id = ?').get(id) as DBExperience;
+export async function updateExperience(id: number, d: ExperienceInput): Promise<DBExperience> {
+  await exec(
+    'UPDATE experience SET role = ?, company = ?, startDate = ?, endDate = ?, current = ?, modality = ?, description = ? WHERE id = ?',
+    [d.role, d.company, d.startDate, d.endDate, d.current, d.modality, d.description, id]
+  );
+  return getExperience(id);
 }
 
-export function deleteExperience(id: number): void {
-  db.prepare('DELETE FROM experience WHERE id = ?').run(id);
+export async function deleteExperience(id: number): Promise<void> {
+  await exec('DELETE FROM experience WHERE id = ?', [id]);
 }
 
 // ── Education ────────────────────────────────────────────────────────
@@ -390,26 +411,30 @@ export interface DBEducation {
 }
 export type EducationInput = Omit<DBEducation, 'id'>;
 
-export function getAllEducation(): DBEducation[] {
-  return db.prepare('SELECT * FROM education ORDER BY startDate DESC, id DESC').all() as DBEducation[];
+const getEducation = (id: number) => get<DBEducation>('SELECT * FROM education WHERE id = ?', [id]);
+
+export function getAllEducation(): Promise<DBEducation[]> {
+  return all<DBEducation>('SELECT * FROM education ORDER BY startDate DESC, id DESC');
 }
 
-export function insertEducation(d: EducationInput): DBEducation {
-  const r = db
-    .prepare('INSERT INTO education (degree, institution, startDate, endDate, current, description) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(d.degree, d.institution, d.startDate, d.endDate, d.current, d.description);
-  return db.prepare('SELECT * FROM education WHERE id = ?').get(Number(r.lastInsertRowid)) as DBEducation;
+export async function insertEducation(d: EducationInput): Promise<DBEducation> {
+  const r = await exec(
+    'INSERT INTO education (degree, institution, startDate, endDate, current, description) VALUES (?, ?, ?, ?, ?, ?)',
+    [d.degree, d.institution, d.startDate, d.endDate, d.current, d.description]
+  );
+  return getEducation(Number(r.lastInsertRowid));
 }
 
-export function updateEducation(id: number, d: EducationInput): DBEducation {
-  db.prepare(
-    'UPDATE education SET degree = ?, institution = ?, startDate = ?, endDate = ?, current = ?, description = ? WHERE id = ?'
-  ).run(d.degree, d.institution, d.startDate, d.endDate, d.current, d.description, id);
-  return db.prepare('SELECT * FROM education WHERE id = ?').get(id) as DBEducation;
+export async function updateEducation(id: number, d: EducationInput): Promise<DBEducation> {
+  await exec(
+    'UPDATE education SET degree = ?, institution = ?, startDate = ?, endDate = ?, current = ?, description = ? WHERE id = ?',
+    [d.degree, d.institution, d.startDate, d.endDate, d.current, d.description, id]
+  );
+  return getEducation(id);
 }
 
-export function deleteEducation(id: number): void {
-  db.prepare('DELETE FROM education WHERE id = ?').run(id);
+export async function deleteEducation(id: number): Promise<void> {
+  await exec('DELETE FROM education WHERE id = ?', [id]);
 }
 
 // ── Certifications ───────────────────────────────────────────────────
@@ -423,26 +448,30 @@ export interface DBCertification {
 }
 export type CertificationInput = Omit<DBCertification, 'id'>;
 
-export function getAllCertifications(): DBCertification[] {
-  return db.prepare('SELECT * FROM certifications ORDER BY issueDate DESC, id DESC').all() as DBCertification[];
+const getCertification = (id: number) => get<DBCertification>('SELECT * FROM certifications WHERE id = ?', [id]);
+
+export function getAllCertifications(): Promise<DBCertification[]> {
+  return all<DBCertification>('SELECT * FROM certifications ORDER BY issueDate DESC, id DESC');
 }
 
-export function insertCertification(d: CertificationInput): DBCertification {
-  const r = db
-    .prepare('INSERT INTO certifications (name, issuer, issueDate, expirationDate, credentialUrl) VALUES (?, ?, ?, ?, ?)')
-    .run(d.name, d.issuer, d.issueDate, d.expirationDate, d.credentialUrl);
-  return db.prepare('SELECT * FROM certifications WHERE id = ?').get(Number(r.lastInsertRowid)) as DBCertification;
+export async function insertCertification(d: CertificationInput): Promise<DBCertification> {
+  const r = await exec(
+    'INSERT INTO certifications (name, issuer, issueDate, expirationDate, credentialUrl) VALUES (?, ?, ?, ?, ?)',
+    [d.name, d.issuer, d.issueDate, d.expirationDate, d.credentialUrl]
+  );
+  return getCertification(Number(r.lastInsertRowid));
 }
 
-export function updateCertification(id: number, d: CertificationInput): DBCertification {
-  db.prepare(
-    'UPDATE certifications SET name = ?, issuer = ?, issueDate = ?, expirationDate = ?, credentialUrl = ? WHERE id = ?'
-  ).run(d.name, d.issuer, d.issueDate, d.expirationDate, d.credentialUrl, id);
-  return db.prepare('SELECT * FROM certifications WHERE id = ?').get(id) as DBCertification;
+export async function updateCertification(id: number, d: CertificationInput): Promise<DBCertification> {
+  await exec(
+    'UPDATE certifications SET name = ?, issuer = ?, issueDate = ?, expirationDate = ?, credentialUrl = ? WHERE id = ?',
+    [d.name, d.issuer, d.issueDate, d.expirationDate, d.credentialUrl, id]
+  );
+  return getCertification(id);
 }
 
-export function deleteCertification(id: number): void {
-  db.prepare('DELETE FROM certifications WHERE id = ?').run(id);
+export async function deleteCertification(id: number): Promise<void> {
+  await exec('DELETE FROM certifications WHERE id = ?', [id]);
 }
 
 // ── Skill groups ─────────────────────────────────────────────────────
@@ -461,50 +490,39 @@ export interface SkillGroupInput {
   skills: string[];
 }
 
-if (!skillGroupsExisted) {
-  const seed = db.prepare('INSERT INTO skill_groups (icon, title, description, skills, position) VALUES (?, ?, ?, ?, ?)');
-  const defaults: [string, string, string, string[]][] = [
-    ['Server', 'Backend Development', 'I design and build robust, scalable, high-performance APIs.', ['Node.js', 'Go', 'Python', 'PostgreSQL', 'Redis', 'REST', 'gRPC']],
-    ['Link2', 'Blockchain / Web3', 'Smart contracts, DeFi protocols and decentralized architectures.', ['Solidity', 'Ethereum', 'Hardhat', 'ethers.js', 'IPFS', 'EVM']],
-    ['Layers', 'Systems Architecture', 'Design of distributed, event-driven systems and microservices.', ['Microservices', 'Kafka', 'RabbitMQ', 'DDD', 'CQRS', 'Event Sourcing']],
-    ['Terminal', 'Tools / DevOps', 'Infrastructure as code, CI/CD and container orchestration.', ['Docker', 'Kubernetes', 'GitHub Actions', 'Terraform', 'AWS', 'Linux']],
-  ];
-  defaults.forEach(([icon, title, description, skills], i) =>
-    seed.run(icon, title, description, JSON.stringify(skills), i)
+const getSkillGroup = (id: number) => get<DBSkillGroup>('SELECT * FROM skill_groups WHERE id = ?', [id]);
+
+export function getAllSkillGroups(): Promise<DBSkillGroup[]> {
+  return all<DBSkillGroup>('SELECT * FROM skill_groups ORDER BY position ASC, id ASC');
+}
+
+export async function insertSkillGroup(d: SkillGroupInput): Promise<DBSkillGroup> {
+  const r = await exec(
+    `INSERT INTO skill_groups (icon, title, description, skills, position)
+     VALUES (?, ?, ?, ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM skill_groups))`,
+    [d.icon, d.title, d.description, JSON.stringify(d.skills)]
   );
+  return getSkillGroup(Number(r.lastInsertRowid));
 }
 
-export function getAllSkillGroups(): DBSkillGroup[] {
-  return db.prepare('SELECT * FROM skill_groups ORDER BY position ASC, id ASC').all() as DBSkillGroup[];
-}
-
-export function insertSkillGroup(d: SkillGroupInput): DBSkillGroup {
-  const next = (db.prepare('SELECT COALESCE(MAX(position), -1) + 1 AS n FROM skill_groups').get() as { n: number }).n;
-  const r = db
-    .prepare('INSERT INTO skill_groups (icon, title, description, skills, position) VALUES (?, ?, ?, ?, ?)')
-    .run(d.icon, d.title, d.description, JSON.stringify(d.skills), next);
-  return db.prepare('SELECT * FROM skill_groups WHERE id = ?').get(Number(r.lastInsertRowid)) as DBSkillGroup;
-}
-
-export function updateSkillGroup(id: number, d: SkillGroupInput): DBSkillGroup {
-  db.prepare('UPDATE skill_groups SET icon = ?, title = ?, description = ?, skills = ? WHERE id = ?').run(
+export async function updateSkillGroup(id: number, d: SkillGroupInput): Promise<DBSkillGroup> {
+  await exec('UPDATE skill_groups SET icon = ?, title = ?, description = ?, skills = ? WHERE id = ?', [
     d.icon,
     d.title,
     d.description,
     JSON.stringify(d.skills),
-    id
-  );
-  return db.prepare('SELECT * FROM skill_groups WHERE id = ?').get(id) as DBSkillGroup;
+    id,
+  ]);
+  return getSkillGroup(id);
 }
 
-export function deleteSkillGroup(id: number): void {
-  db.prepare('DELETE FROM skill_groups WHERE id = ?').run(id);
+export async function deleteSkillGroup(id: number): Promise<void> {
+  await exec('DELETE FROM skill_groups WHERE id = ?', [id]);
 }
 
 /** Sets position = index of the id in the given array. */
-export function reorderSkillGroups(ids: number[]): void {
-  const upd = db.prepare('UPDATE skill_groups SET position = ? WHERE id = ?');
-  db.transaction(() => ids.forEach((id, i) => upd.run(i, id)))();
+export function reorderSkillGroups(ids: number[]): Promise<void> {
+  return transaction(ids.map((id, i) => ({ sql: 'UPDATE skill_groups SET position = ? WHERE id = ?', args: [i, id] })));
 }
 
 // ── Projects ─────────────────────────────────────────────────────────
@@ -527,50 +545,51 @@ export interface ProjectInput {
   imageUrl: string;
 }
 
-export function getAllProjects(): DBProject[] {
-  return db.prepare('SELECT * FROM projects ORDER BY position ASC, id ASC').all() as DBProject[];
+const getProject = (id: number) => get<DBProject>('SELECT * FROM projects WHERE id = ?', [id]);
+
+export function getAllProjects(): Promise<DBProject[]> {
+  return all<DBProject>('SELECT * FROM projects ORDER BY position ASC, id ASC');
 }
 
-export function insertProject(d: ProjectInput): DBProject {
-  const next = (db.prepare('SELECT COALESCE(MAX(position), -1) + 1 AS n FROM projects').get() as { n: number }).n;
-  const r = db
-    .prepare(
-      'INSERT INTO projects (title, description, tags, githubUrl, liveUrl, imageUrl, position) VALUES (?, ?, ?, ?, ?, ?, ?)'
-    )
-    .run(d.title, d.description, JSON.stringify(d.tags), d.githubUrl, d.liveUrl, d.imageUrl, next);
-  return db.prepare('SELECT * FROM projects WHERE id = ?').get(Number(r.lastInsertRowid)) as DBProject;
+export async function insertProject(d: ProjectInput): Promise<DBProject> {
+  const r = await exec(
+    `INSERT INTO projects (title, description, tags, githubUrl, liveUrl, imageUrl, position)
+     VALUES (?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM projects))`,
+    [d.title, d.description, JSON.stringify(d.tags), d.githubUrl, d.liveUrl, d.imageUrl]
+  );
+  return getProject(Number(r.lastInsertRowid));
 }
 
-export function updateProject(id: number, d: ProjectInput): DBProject {
-  db.prepare(
-    'UPDATE projects SET title = ?, description = ?, tags = ?, githubUrl = ?, liveUrl = ?, imageUrl = ? WHERE id = ?'
-  ).run(d.title, d.description, JSON.stringify(d.tags), d.githubUrl, d.liveUrl, d.imageUrl, id);
-  return db.prepare('SELECT * FROM projects WHERE id = ?').get(id) as DBProject;
+export async function updateProject(id: number, d: ProjectInput): Promise<DBProject> {
+  await exec(
+    'UPDATE projects SET title = ?, description = ?, tags = ?, githubUrl = ?, liveUrl = ?, imageUrl = ? WHERE id = ?',
+    [d.title, d.description, JSON.stringify(d.tags), d.githubUrl, d.liveUrl, d.imageUrl, id]
+  );
+  return getProject(id);
 }
 
-export function deleteProject(id: number): void {
-  db.prepare('DELETE FROM projects WHERE id = ?').run(id);
+export async function deleteProject(id: number): Promise<void> {
+  await exec('DELETE FROM projects WHERE id = ?', [id]);
 }
 
-export function reorderProjects(ids: number[]): void {
-  const upd = db.prepare('UPDATE projects SET position = ? WHERE id = ?');
-  db.transaction(() => ids.forEach((id, i) => upd.run(i, id)))();
+export function reorderProjects(ids: number[]): Promise<void> {
+  return transaction(ids.map((id, i) => ({ sql: 'UPDATE projects SET position = ? WHERE id = ?', args: [i, id] })));
 }
 
 // ── Section subtexts ─────────────────────────────────────────────────
 /** Stored overrides on top of the built-in defaults (an empty stored value = intentionally hidden). */
-export function getSectionTexts(): Record<string, string> {
-  const rows = db.prepare('SELECT key, subtitle FROM section_texts').all() as { key: string; subtitle: string }[];
+export async function getSectionTexts(): Promise<Record<string, string>> {
+  const rows = await all<{ key: string; subtitle: string }>('SELECT key, subtitle FROM section_texts');
   const texts: Record<string, string> = { ...SECTION_DEFAULTS };
   for (const r of rows) texts[r.key] = r.subtitle;
   return texts;
 }
 
-export function saveSectionTexts(texts: Record<string, string>): void {
-  const upsert = db.prepare(
-    'INSERT INTO section_texts (key, subtitle) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET subtitle = excluded.subtitle'
+export function saveSectionTexts(texts: Record<string, string>): Promise<void> {
+  return transaction(
+    Object.entries(texts).map(([key, subtitle]) => ({
+      sql: 'INSERT INTO section_texts (key, subtitle) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET subtitle = excluded.subtitle',
+      args: [key, subtitle],
+    }))
   );
-  db.transaction(() => {
-    for (const [key, subtitle] of Object.entries(texts)) upsert.run(key, subtitle);
-  })();
 }

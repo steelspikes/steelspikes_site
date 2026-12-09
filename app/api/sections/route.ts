@@ -6,7 +6,7 @@ import { SECTION_KEYS, SECTION_TEXT_MAX } from '@/app/lib/sectionTexts';
 /** Public: every section subtext (stored override, or the built-in default). */
 export async function GET() {
   try {
-    return NextResponse.json(getSectionTexts());
+    return NextResponse.json(await getSectionTexts());
   } catch (error) {
     console.error('Error fetching section texts:', error);
     return NextResponse.json({ error: 'Error fetching section texts' }, { status: 500 });
@@ -42,8 +42,8 @@ export async function PUT(request: Request) {
       clean[key] = text;
     }
 
-    saveSectionTexts(clean);
-    return NextResponse.json({ message: 'Section texts saved', texts: getSectionTexts() });
+    await saveSectionTexts(clean);
+    return NextResponse.json({ message: 'Section texts saved', texts: await getSectionTexts() });
   } catch (error) {
     console.error('Error saving section texts:', error);
     return NextResponse.json({ error: 'Error saving to the database' }, { status: 500 });
